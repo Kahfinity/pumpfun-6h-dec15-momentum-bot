@@ -1,6 +1,6 @@
 // Deterministic Pump.fun bonding-curve trading bot (agent-fun/replay/v2)
-// Iteration 4: Multi-buyer rebound confirmation (recent unique buyers in 15-slot window),
-// stale-position exit, calibrated Tier-1 sizing, and micro-sized Tier-2 guardrail breadth.
+// Iteration 8: Scaled Confirmed Dip-Rebound with Hammer Adds, Partial Profit Banking,
+// Paced Tranche Exits, and Micro Breadth for 6h guardrail safety.
 // Pure Node.js 22 stdlib, zero external dependencies, zero network access.
 
 import * as readline from 'node:readline';
@@ -129,10 +129,14 @@ interface SellOrder {
 
 type Order = BuyOrder | SellOrder;
 
-interface RecentBuy {
+type BookKind = 'climb' | 'dip' | 'breadth';
+
+interface TapeEntry {
   slot: number;
+  isBuy: boolean;
   user: string;
   sol: number;
+  rSol: number;
 }
 
 interface CoinStats {
@@ -150,19 +154,22 @@ interface CoinStats {
   peakSlot: number;
   peakRealSol: bigint;
   buyers: Set<string>;
-  recentBuys: RecentBuy[];
-  lastBuySol: number;
-  lastWasBuy: boolean;
-  lastTradeSlot: number;
-  entered: boolean;
+  recentW: TapeEntry[];
+  recent15: TapeEntry[];
+  enteredBooks: Set<BookKind>;
+  cooldownUntil: number;
 }
 
 interface PositionState {
   mint: string;
+  book: BookKind;
   entrySlot: number;
-  entryPrice: number;
   peakPrice: number;
-  tier: 1 | 2;
+  sentAdds: number;
+  lastSentSlot: number;
+  bankedStage: number;
+  exiting: boolean;
+  urgentExit: boolean;
 }
 
 interface PendingOrder {
@@ -170,61 +177,93 @@ interface PendingOrder {
   mint: string;
   side: 'buy' | 'sell';
   reservedCash: bigint;
-  tier?: 1 | 2;
+  book?: BookKind;
+  isInitial?: boolean;
 }
 
-// Strategy parameters (Iteration 4: Confirmed Dual-Tier Dip-Rebound)
+// Strategy parameters (Iteration 8: Scaled Confirmed Dip-Rebound + Hammer Adds + Tranche Exits)
 const CFG = {
-  // Tier 1: High-conviction deep-reserve rebound with multi-buyer confirmation
-  t1MinPeakSol: 18n * LAMPORTS_PER_SOL,
-  t1MinCurSol: 9n * LAMPORTS_PER_SOL,
-  t1MinBuyers: 15,
-  t1MinTriggerBuySol: 1.0,
-  t1MinRecentBuyers: 2,
-  t1MaxStake: 550_000_000n, // 0.55 SOL
-  t1DdMin: 0.30,
-  t1DdMax: 0.60,
+  // Book 1 disabled (ClimbOnly had high drawdown in stress/grade-local)
+  enableClimb: false,
+  climbWinSlots: 45,
+  climbMinRSol: 22n * LAMPORTS_PER_SOL,
+  climbMaxRSol: 70n * LAMPORTS_PER_SOL,
+  climbMinAgeSlots: 30,
+  climbMinGainRSol: 18.0,
+  climbMinUniqBuyers: 22,
+  climbMaxAdds: 20,
+  climbAddWinSlots: 45,
+  climbMaxAddGain: 0.35,
+  climbPosEqFrac: 0.40,
+  climbTp: 0.90,
+  climbSl: 0.22,
+  climbTrailAct: 0.30,
+  climbTrailDrop: 0.15,
+  climbMaxHoldSlots: 350,
 
-  // Tier 2: Micro-sized mid-reserve rebound for 6h breadth (>=20 distinct mints guardrail)
-  t2MinPeakSol: 5n * LAMPORTS_PER_SOL,
-  t2MaxPeakSol: 18n * LAMPORTS_PER_SOL,
-  t2MinCurSol: 2_200_000_000n, // 2.2 SOL
-  t2MinBuyers: 6,
-  t2MinTriggerBuySol: 0.35,
-  t2MinRecentBuyers: 2,
-  t2MaxStake: 14_000_000n, // 0.014 SOL (safely above 0.01 SOL guardrail)
-  t2DdMin: 0.25,
-  t2DdMax: 0.70,
+  // Book 2: Confirmed Deep Dip-Rebound (High-Liquidity pk22/r11 Asymmetric Green-Pyramid)
+  dipMinPeakSol: 22n * LAMPORTS_PER_SOL,
+  dipMinCurSol: 11n * LAMPORTS_PER_SOL,
+  dipMinBuyers: 18,
+  dipMinTriggerBuySol: 1.0,
+  dipMinRecentBuyers: 2,
+  dipDdMin: 0.30,
+  dipDdMax: 0.60,
+  dipInitBurstAdds: 4,
+  dipMaxAdds: 45,
+  dipAddWinSlots: 60,
+  dipMinGreenAddGain: 0.03,
+  dipMaxAddGain: 0.30,
+  dipPosEqFrac: 0.80,
+  dipTp: 0.85,
+  dipSl: 0.24,
+  dipTrailAct: 0.25,
+  dipTrailDrop: 0.13,
+  dipMaxHoldSlots: 260,
 
-  // Shared dip timing & confirmation window
+  // Book 3: Micro-sized mid-reserve dip-rebound (6h >=20 distinct mints guardrail safety)
+  breadthMinPeakSol: 5n * LAMPORTS_PER_SOL,
+  breadthMaxPeakSol: 22n * LAMPORTS_PER_SOL,
+  breadthMinCurSol: 2_200_000_000n,
+  breadthMinBuyers: 6,
+  breadthMinTriggerBuySol: 0.35,
+  breadthMinRecentBuyers: 2,
+  breadthDdMin: 0.25,
+  breadthDdMax: 0.70,
+  breadthMaxStake: 14_000_000n,
+  breadthTp: 0.28,
+  breadthSl: 0.20,
+  breadthTrailAct: 0.18,
+  breadthTrailDrop: 0.10,
+  breadthStaleSlots: 70,
+  breadthMaxHoldSlots: 150,
+
+  // Shared execution & risk controls
   recentWindowSlots: 15,
   minSlotsSincePeak: 3,
   maxSlotsSincePeak: 450,
+  addSpacingSlots: 1,
+  minAddGain: -0.05,
+  staleSlots: 90,
+  cooldownSlots: 30,
 
-  // Execution & sizing
-  minOrderLamports: 12_000_000n, // 0.012 SOL (> 0.01 SOL guardrail)
-  reserveSafetyBps: 95,
+  // Partial profit banking ladder (lock gains early at +25% and +55%)
+  bank1At: 0.25,
+  bank1Frac: 0.35,
+  bank2At: 0.55,
+  bank2Frac: 0.30,
+
+  // Paced tranche exit cap (fraction of virtual token reserves)
+  sellImpactBps: 100, // 1.00% of virtual_token_reserves per tranche
+  minOrderLamports: 12_000_000n,
+  reserveSafetyBps: 98,
   buySlippageBps: 3000,
-  sellSlippageBps: 6000,
+  sellSlippageBps: 10000,
+  maxAddRealSol: 83n * LAMPORTS_PER_SOL,
 
-  // Exit & risk controls
-  t1TakeProfitPct: 0.35,
-  t1StopLossPct: 0.25,
-  t1TrailActivatePct: 0.24,
-  t1TrailDropPct: 0.12,
-  t1StaleSlots: 90,
-  t1MaxHoldSlots: 250,
-
-  t2TakeProfitPct: 0.28,
-  t2StopLossPct: 0.20,
-  t2TrailActivatePct: 0.18,
-  t2TrailDropPct: 0.10,
-  t2StaleSlots: 70,
-  t2MaxHoldSlots: 150,
-
-  // Always keep 1 position slot reserved for Tier 1
-  tier1ReservedSlots: 1,
-  equityGuardRatio: 0.80,
+  // Reserve 2 slots for primary Dip book so Breadth never blocks it
+  primaryReservedSlots: 2,
+  equityGuardRatio: 0.55,
 };
 
 let hello: HelloMsg | null = null;
@@ -266,23 +305,30 @@ function handleBatch(batch: BatchMsg): Order[] {
         const q = Number(fill.quote_lamports);
         const t = Number(fill.token_amount);
         const fillPrice = t > 0 ? q / t : (c ? c.lastPrice : 0);
-        if (!posMeta.has(fill.mint)) {
+        const existing = posMeta.get(fill.mint);
+        if (!existing) {
           posMeta.set(fill.mint, {
             mint: fill.mint,
+            book: po?.book ?? 'dip',
             entrySlot: fill.slot,
-            entryPrice: fillPrice,
             peakPrice: Math.max(fillPrice, c ? c.lastPrice : fillPrice),
-            tier: po?.tier ?? 1,
+            sentAdds: 1,
+            lastSentSlot: fill.slot,
+            bankedStage: 0,
+            exiting: false,
+            urgentExit: false,
           });
+        } else if (c && c.lastPrice > existing.peakPrice) {
+          existing.peakPrice = c.lastPrice;
         }
-      } else if (c && (fill.status === 'failed' || fill.status === 'rejected')) {
-        // Allow retry if a random tx failure or transient rejection blocked entry
-        c.entered = false;
+      } else if (c && po?.isInitial && po.book && !posMeta.has(fill.mint)) {
+        // Retry allowed if initial entry failed or was rejected
+        c.enteredBooks.delete(po.book);
       }
     }
   }
 
-  // 2. Update coin states from chain events (with intra-batch flow aggregation)
+  // 2. Update coin states from chain events
   const touchedMints: string[] = [];
   const touchedSet = new Set<string>();
   const batchMaxBuy = new Map<string, number>();
@@ -306,11 +352,10 @@ function handleBatch(batch: BatchMsg): Order[] {
         peakSlot: ev.slot,
         peakRealSol: 0n,
         buyers: new Set<string>(),
-        recentBuys: [],
-        lastBuySol: 0,
-        lastWasBuy: false,
-        lastTradeSlot: ev.slot,
-        entered: false,
+        recentW: [],
+        recent15: [],
+        enteredBooks: new Set<BookKind>(),
+        cooldownUntil: 0,
       };
       coins.set(ev.mint, c);
     }
@@ -320,22 +365,6 @@ function handleBatch(batch: BatchMsg): Order[] {
       c.creator = ev.creator ?? ev.user;
     } else if (ev.event === 'TradeEvent') {
       const solAmt = Number(ev.sol_amount) / 1e9;
-      if (ev.is_buy) {
-        c.buyers.add(ev.user);
-        c.recentBuys.push({ slot: ev.slot, user: ev.user, sol: solAmt });
-        c.lastWasBuy = true;
-        c.lastBuySol = solAmt;
-        const prevMax = batchMaxBuy.get(ev.mint) ?? 0;
-        if (solAmt > prevMax) batchMaxBuy.set(ev.mint, solAmt);
-        batchNetSol.set(ev.mint, (batchNetSol.get(ev.mint) ?? 0) + solAmt);
-      } else {
-        c.lastWasBuy = false;
-        c.lastBuySol = 0;
-        batchNetSol.set(ev.mint, (batchNetSol.get(ev.mint) ?? 0) - solAmt);
-        if (c.creator && ev.user === c.creator) {
-          c.creatorSold = true;
-        }
-      }
       c.realSol = BigInt(ev.real_sol_reserves);
       c.realTok = BigInt(ev.real_token_reserves);
       c.virtSol = BigInt(ev.virtual_sol_reserves);
@@ -348,7 +377,20 @@ function handleBatch(batch: BatchMsg): Order[] {
       if (c.realSol > c.peakRealSol) {
         c.peakRealSol = c.realSol;
       }
-      c.lastTradeSlot = ev.slot;
+      const rSolNum = Number(c.realSol) / 1e9;
+      const entry: TapeEntry = { slot: ev.slot, isBuy: ev.is_buy, user: ev.user, sol: solAmt, rSol: rSolNum };
+      c.recentW.push(entry);
+      c.recent15.push(entry);
+
+      if (ev.is_buy) {
+        c.buyers.add(ev.user);
+        const prevMax = batchMaxBuy.get(ev.mint) ?? 0;
+        if (solAmt > prevMax) batchMaxBuy.set(ev.mint, solAmt);
+        batchNetSol.set(ev.mint, (batchNetSol.get(ev.mint) ?? 0) + solAmt);
+      } else {
+        batchNetSol.set(ev.mint, (batchNetSol.get(ev.mint) ?? 0) - solAmt);
+        if (c.creator && ev.user === c.creator) c.creatorSold = true;
+      }
 
       if (!touchedSet.has(ev.mint)) {
         touchedSet.add(ev.mint);
@@ -359,7 +401,6 @@ function handleBatch(batch: BatchMsg): Order[] {
     }
   }
 
-  // Update marks
   for (const m of batch.marks) {
     const c = coins.get(m.mint);
     if (c) {
@@ -384,15 +425,14 @@ function handleBatch(batch: BatchMsg): Order[] {
     if (tok <= 0n) continue;
     heldMap.set(p.mint, p);
     const c = coins.get(p.mint);
-    if (c) {
-      posValue += estimateSellValue(tok, c.virtSol, c.virtTok);
-    }
+    if (c) posValue += estimateSellValue(tok, c.virtSol, c.virtTok);
   }
 
-  // Prune posMeta for closed positions
   for (const mint of posMeta.keys()) {
     if (!heldMap.has(mint)) {
       posMeta.delete(mint);
+      const c = coins.get(mint);
+      if (c) c.cooldownUntil = slot + CFG.cooldownSlots;
     }
   }
 
@@ -401,72 +441,89 @@ function handleBatch(batch: BatchMsg): Order[] {
 
   const orders: Order[] = [];
 
-  // Track pending sells & buys
   const pendingSellMints = new Set<string>();
   const pendingBuyMints = new Set<string>();
+  const pendingBuyCostByMint = new Map<string, bigint>();
   let reservedCash = 0n;
+
   for (const po of pending.values()) {
-    if (po.side === 'sell') pendingSellMints.add(po.mint);
-    if (po.side === 'buy') {
+    if (po.side === 'sell') {
+      pendingSellMints.add(po.mint);
+    } else {
       pendingBuyMints.add(po.mint);
       reservedCash += po.reservedCash;
+      pendingBuyCostByMint.set(po.mint, (pendingBuyCostByMint.get(po.mint) ?? 0n) + po.reservedCash);
     }
   }
 
-  // 4. Exit management for open positions
+  let freeCash = cash > reservedCash ? cash - reservedCash : 0n;
+
+  // 4. Manage open positions: Exits, Partial Profit Banking, and True Hammer Adds
   for (const [mint, pos] of heldMap) {
     if (orders.length >= caps.max_orders_per_batch) break;
-    if (pendingSellMints.has(mint)) continue;
-
     const c = coins.get(mint);
     if (!c || c.complete) continue;
 
     const tokAmt = BigInt(pos.token_amount);
+    const costLamports = BigInt(pos.cost_lamports);
     let meta = posMeta.get(mint);
     if (!meta) {
       meta = {
         mint,
+        book: 'dip',
         entrySlot: slot,
-        entryPrice: c.lastPrice,
         peakPrice: c.lastPrice,
-        tier: 1,
+        sentAdds: 1,
+        lastSentSlot: slot,
+        bankedStage: 0,
+        exiting: false,
+        urgentExit: false,
       };
       posMeta.set(mint, meta);
     }
 
     const curPrice = c.lastPrice;
-    if (curPrice > meta.peakPrice) {
-      meta.peakPrice = curPrice;
-    }
+    if (curPrice > meta.peakPrice) meta.peakPrice = curPrice;
 
-    const gainPct = meta.entryPrice > 0 ? (curPrice - meta.entryPrice) / meta.entryPrice : 0;
+    const avgEntryPrice = tokAmt > 0n ? Number(costLamports) / Number(tokAmt) : curPrice;
+    const gainPct = avgEntryPrice > 0 ? (curPrice - avgEntryPrice) / avgEntryPrice : 0;
+    const peakGainPct = avgEntryPrice > 0 ? (meta.peakPrice - avgEntryPrice) / avgEntryPrice : 0;
     const dropFromPeak = meta.peakPrice > 0 ? (meta.peakPrice - curPrice) / meta.peakPrice : 0;
     const heldSlots = slot - meta.entrySlot;
 
-    const tp = meta.tier === 1 ? CFG.t1TakeProfitPct : CFG.t2TakeProfitPct;
-    const sl = meta.tier === 1 ? CFG.t1StopLossPct : CFG.t2StopLossPct;
-    const trailAct = meta.tier === 1 ? CFG.t1TrailActivatePct : CFG.t2TrailActivatePct;
-    const trailDrop = meta.tier === 1 ? CFG.t1TrailDropPct : CFG.t2TrailDropPct;
-    const staleSlots = meta.tier === 1 ? CFG.t1StaleSlots : CFG.t2StaleSlots;
-    const maxHold = meta.tier === 1 ? CFG.t1MaxHoldSlots : CFG.t2MaxHoldSlots;
+    const isClimb = meta.book === 'climb';
+    const isDip = meta.book === 'dip';
+    const tp = isClimb ? CFG.climbTp : (isDip ? CFG.dipTp : CFG.breadthTp);
+    const sl = isClimb ? CFG.climbSl : (isDip ? CFG.dipSl : CFG.breadthSl);
+    const trailAct = isClimb ? CFG.climbTrailAct : (isDip ? CFG.dipTrailAct : CFG.breadthTrailAct);
+    const trailDrop = isClimb ? CFG.climbTrailDrop : (isDip ? CFG.dipTrailDrop : CFG.breadthTrailDrop);
+    const stale = isClimb || isDip ? CFG.staleSlots : CFG.breadthStaleSlots;
+    const maxHold = isClimb ? CFG.climbMaxHoldSlots : (isDip ? CFG.dipMaxHoldSlots : CFG.breadthMaxHoldSlots);
 
-    let shouldSell = false;
-    if (gainPct >= tp) {
-      shouldSell = true;
-    } else if (gainPct <= -sl) {
-      shouldSell = true;
-    } else if (meta.peakPrice >= meta.entryPrice * (1 + trailAct) && dropFromPeak >= trailDrop) {
-      shouldSell = true;
-    } else if (heldSlots >= staleSlots && gainPct < 0.04) {
-      shouldSell = true;
-    } else if (heldSlots >= maxHold) {
-      shouldSell = true;
+    if (!meta.exiting) {
+      if (gainPct <= -sl) {
+        meta.exiting = true;
+        meta.urgentExit = true;
+      } else if (tp > 0 && gainPct >= tp) {
+        meta.exiting = true;
+      } else if (peakGainPct >= trailAct && dropFromPeak >= trailDrop) {
+        meta.exiting = true;
+        meta.urgentExit = true;
+      } else if (heldSlots >= stale && gainPct < 0.04) {
+        meta.exiting = true;
+        meta.urgentExit = true;
+      } else if (heldSlots >= maxHold) {
+        meta.exiting = true;
+        meta.urgentExit = true;
+      }
     }
 
-    if (shouldSell) {
-      const maxSellTok = (c.realTok * BigInt(caps.max_order_bps_of_real_reserve)) / BPS_DENOM;
-      const sellTok = maxSellTok > 0n && tokAmt > maxSellTok ? maxSellTok : tokAmt;
-      if (sellTok > 0n) {
+    const maxTrancheTok = (c.virtTok * BigInt(CFG.sellImpactBps)) / BPS_DENOM;
+
+    // Exit execution: paced tranche exit to avoid large curve price impact
+    if (meta.exiting) {
+      if (!pendingSellMints.has(mint) && tokAmt > 0n) {
+        const sellTok = (maxTrancheTok > 0n && tokAmt > maxTrancheTok) ? maxTrancheTok : tokAmt;
         const cid = nextClientId('s');
         orders.push({
           side: 'sell',
@@ -478,86 +535,204 @@ function handleBatch(batch: BatchMsg): Order[] {
         pending.set(cid, { clientId: cid, mint, side: 'sell', reservedCash: 0n });
         pendingSellMints.add(mint);
       }
+      continue;
+    }
+
+    // Partial profit banking ladder (for Climb & Dip books)
+    if ((isClimb || isDip) && !pendingSellMints.has(mint)) {
+      let bankFrac = 0;
+      if (meta.bankedStage === 0 && gainPct >= CFG.bank1At) {
+        meta.bankedStage = 1;
+        bankFrac = CFG.bank1Frac;
+      } else if (meta.bankedStage === 1 && gainPct >= CFG.bank2At) {
+        meta.bankedStage = 2;
+        bankFrac = CFG.bank2Frac;
+      }
+      if (bankFrac > 0) {
+        const wantTok = (tokAmt * BigInt(Math.round(bankFrac * 1000))) / 1000n;
+        const sellTok = maxTrancheTok > 0n && wantTok > maxTrancheTok ? maxTrancheTok : wantTok;
+        if (sellTok > 0n) {
+          const cid = nextClientId('k');
+          orders.push({
+            side: 'sell',
+            client_id: cid,
+            mint,
+            token_amount: sellTok.toString(),
+            max_slippage_bps: CFG.sellSlippageBps,
+          });
+          pending.set(cid, { clientId: cid, mint, side: 'sell', reservedCash: 0n });
+          pendingSellMints.add(mint);
+          continue;
+        }
+      }
+    }
+
+    // True Hammer Adds for primary books (Asymmetric: small initial burst, then pyramid ONLY on green!)
+    if ((isClimb || isDip) && meta.bankedStage === 0 && !pendingSellMints.has(mint) && c.realSol <= CFG.maxAddRealSol) {
+      const maxAdds = isClimb ? CFG.climbMaxAdds : CFG.dipMaxAdds;
+      const addWin = isClimb ? CFG.climbAddWinSlots : CFG.dipAddWinSlots;
+      const maxAddGain = isClimb ? CFG.climbMaxAddGain : CFG.dipMaxAddGain;
+      const posFrac = isClimb ? CFG.climbPosEqFrac : CFG.dipPosEqFrac;
+      const maxPosLamports = BigInt(Math.floor(Number(equity) * posFrac));
+      const committed = costLamports + (pendingBuyCostByMint.get(mint) ?? 0n);
+      const minG = meta.sentAdds < CFG.dipInitBurstAdds ? CFG.minAddGain : CFG.dipMinGreenAddGain;
+
+      if (
+        meta.sentAdds < maxAdds &&
+        slot - meta.lastSentSlot >= CFG.addSpacingSlots &&
+        heldSlots <= addWin &&
+        gainPct >= minG &&
+        gainPct <= maxAddGain &&
+        committed < maxPosLamports
+      ) {
+        const cap = (c.realSol * BigInt(caps.max_order_bps_of_real_reserve) * BigInt(CFG.reserveSafetyBps)) / (BPS_DENOM * 100n);
+        const remPos = maxPosLamports - committed;
+        const availCash = freeCash > txFee * 3n ? freeCash - txFee * 3n : 0n;
+        let amt = cap < remPos ? cap : remPos;
+        if (amt > availCash) amt = availCash;
+
+        if (amt >= CFG.minOrderLamports) {
+          const cid = nextClientId('a');
+          orders.push({
+            side: 'buy',
+            client_id: cid,
+            mint,
+            quote_lamports: amt.toString(),
+            max_slippage_bps: CFG.buySlippageBps,
+          });
+          meta.sentAdds += 1;
+          meta.lastSentSlot = slot;
+          const reserve = amt + txFee;
+          pending.set(cid, { clientId: cid, mint, side: 'buy', reservedCash: reserve, book: meta.book });
+          freeCash -= reserve;
+          pendingBuyCostByMint.set(mint, (pendingBuyCostByMint.get(mint) ?? 0n) + reserve);
+        }
+      }
     }
   }
 
-  // 5. Entry evaluation (Prioritized Dual-Tier Dip-Rebound)
+  // 5. New entry evaluation (Prioritized: Book 1 Climb > Book 2 Dip > Book 3 Breadth)
   const equityGuardTriggered = peakEquity > 0n && Number(equity) < Number(peakEquity) * CFG.equityGuardRatio;
   if (!equityGuardTriggered) {
-    let freeCash = cash > reservedCash ? cash - reservedCash : 0n;
     const openOrPending = new Set<string>([...heldMap.keys(), ...pendingBuyMints]);
     let availableSlots = caps.max_open_positions - openOrPending.size;
 
-    const candidates: Array<{ mint: string; tier: 1 | 2; targetStake: bigint; c: CoinStats }> = [];
+    const candidates: Array<{ mint: string; book: BookKind; priority: number; maxStake: bigint; c: CoinStats }> = [];
 
     for (const mint of touchedMints) {
       const c = coins.get(mint);
-      if (!c || c.complete || c.entered || openOrPending.has(mint)) continue;
+      if (!c || c.complete || openOrPending.has(mint) || slot < c.cooldownUntil) continue;
       if (c.maxPrice <= 0) continue;
+
+      while (c.recentW.length > 0 && slot - c.recentW[0].slot > CFG.climbWinSlots) c.recentW.shift();
+      while (c.recent15.length > 0 && slot - c.recent15[0].slot > CFG.recentWindowSlots) c.recent15.shift();
 
       const maxBuy = batchMaxBuy.get(mint) ?? 0;
       const netFlow = batchNetSol.get(mint) ?? 0;
-      if (maxBuy <= 0 || netFlow <= 0) continue;
-
       const dd = (c.maxPrice - c.lastPrice) / c.maxPrice;
       const sincePeak = slot - c.peakSlot;
-      if (sincePeak < CFG.minSlotsSincePeak || sincePeak > CFG.maxSlotsSincePeak) continue;
 
-      // Prune stale recent buys and count unique recent buyers
-      while (c.recentBuys.length > 0 && slot - c.recentBuys[0].slot > CFG.recentWindowSlots) {
-        c.recentBuys.shift();
-      }
-      const recentBuyerSet = new Set<string>();
-      for (const rb of c.recentBuys) recentBuyerSet.add(rb.user);
-      const uniqueRecentBuyers = recentBuyerSet.size;
+      let chosenBook: BookKind | null = null;
+      let priority = 3;
+      let maxStake = 0n;
 
+      // Book 1: High-Velocity Broad-Demand Climb
       if (
-        c.peakRealSol >= CFG.t1MinPeakSol &&
-        c.realSol >= CFG.t1MinCurSol &&
-        c.buyers.size >= CFG.t1MinBuyers &&
-        uniqueRecentBuyers >= CFG.t1MinRecentBuyers &&
-        dd >= CFG.t1DdMin &&
-        dd <= CFG.t1DdMax &&
-        maxBuy >= CFG.t1MinTriggerBuySol
+        CFG.enableClimb &&
+        !c.enteredBooks.has('climb') &&
+        c.realSol >= CFG.climbMinRSol &&
+        c.realSol <= CFG.climbMaxRSol &&
+        slot - c.createSlot >= CFG.climbMinAgeSlots &&
+        c.recentW.length > 0
       ) {
-        candidates.push({ mint, tier: 1, targetStake: CFG.t1MaxStake, c });
-      } else if (
-        c.peakRealSol >= CFG.t2MinPeakSol &&
-        c.peakRealSol < CFG.t2MaxPeakSol &&
-        c.realSol >= CFG.t2MinCurSol &&
-        c.buyers.size >= CFG.t2MinBuyers &&
-        uniqueRecentBuyers >= CFG.t2MinRecentBuyers &&
-        dd >= CFG.t2DdMin &&
-        dd <= CFG.t2DdMax &&
-        maxBuy >= CFG.t2MinTriggerBuySol
+        const minR = c.recentW[0].rSol;
+        const curR = Number(c.realSol) / 1e9;
+        if (curR - minR >= CFG.climbMinGainRSol) {
+          const uniqW = new Set<string>();
+          for (const r of c.recentW) if (r.isBuy) uniqW.add(r.user);
+          if (uniqW.size >= CFG.climbMinUniqBuyers) {
+            chosenBook = 'climb';
+            priority = 1;
+            maxStake = BigInt(Math.floor(Number(equity) * CFG.climbPosEqFrac));
+          }
+        }
+      }
+
+      // Book 2: Confirmed Deep Dip-Rebound
+      if (
+        !chosenBook &&
+        !c.enteredBooks.has('dip') &&
+        maxBuy >= CFG.dipMinTriggerBuySol &&
+        netFlow > 0 &&
+        dd >= CFG.dipDdMin &&
+        dd <= CFG.dipDdMax &&
+        sincePeak >= CFG.minSlotsSincePeak &&
+        sincePeak <= CFG.maxSlotsSincePeak &&
+        c.peakRealSol >= CFG.dipMinPeakSol &&
+        c.realSol >= CFG.dipMinCurSol &&
+        c.buyers.size >= CFG.dipMinBuyers
       ) {
-        candidates.push({ mint, tier: 2, targetStake: CFG.t2MaxStake, c });
+        const uniq15 = new Set<string>();
+        for (const r of c.recent15) if (r.isBuy) uniq15.add(r.user);
+        if (uniq15.size >= CFG.dipMinRecentBuyers) {
+          chosenBook = 'dip';
+          priority = 2;
+          maxStake = BigInt(Math.floor(Number(equity) * CFG.dipPosEqFrac));
+        }
+      }
+
+      // Book 3: Micro Breadth (only for mid-reserve tokens, never competing with primary books)
+      if (
+        !chosenBook &&
+        !c.enteredBooks.has('breadth') &&
+        maxBuy >= CFG.breadthMinTriggerBuySol &&
+        netFlow > 0 &&
+        dd >= CFG.breadthDdMin &&
+        dd <= CFG.breadthDdMax &&
+        sincePeak >= CFG.minSlotsSincePeak &&
+        sincePeak <= CFG.maxSlotsSincePeak &&
+        c.peakRealSol >= CFG.breadthMinPeakSol &&
+        c.peakRealSol < CFG.breadthMaxPeakSol &&
+        c.realSol >= CFG.breadthMinCurSol &&
+        c.buyers.size >= CFG.breadthMinBuyers
+      ) {
+        const uniq15 = new Set<string>();
+        for (const r of c.recent15) if (r.isBuy) uniq15.add(r.user);
+        if (uniq15.size >= CFG.breadthMinRecentBuyers) {
+          chosenBook = 'breadth';
+          priority = 3;
+          maxStake = CFG.breadthMaxStake;
+        }
+      }
+
+      if (chosenBook) {
+        candidates.push({ mint, book: chosenBook, priority, maxStake, c });
       }
     }
 
-    // Prioritize Tier 1 over Tier 2 deterministically (preserving event order within tier)
-    candidates.sort((a, b) => a.tier - b.tier);
+    candidates.sort((a, b) => a.priority - b.priority);
 
     for (const cand of candidates) {
       if (orders.length >= caps.max_orders_per_batch || availableSlots <= 0) break;
-      if (cand.tier === 2 && availableSlots <= CFG.tier1ReservedSlots) continue;
+      if (cand.book === 'breadth' && availableSlots <= CFG.primaryReservedSlots) continue;
 
-      const maxCap = (cand.c.realSol * BigInt(caps.max_order_bps_of_real_reserve) * BigInt(CFG.reserveSafetyBps)) / (BPS_DENOM * 100n);
-      const orderAmt = maxCap < cand.targetStake ? maxCap : cand.targetStake;
-      if (orderAmt < CFG.minOrderLamports) continue;
-      if (freeCash < orderAmt + txFee * 2n) continue;
+      const cap = (cand.c.realSol * BigInt(caps.max_order_bps_of_real_reserve) * BigInt(CFG.reserveSafetyBps)) / (BPS_DENOM * 100n);
+      const availCash = freeCash > txFee * 3n ? freeCash - txFee * 3n : 0n;
+      let amt = cap < cand.maxStake ? cap : cand.maxStake;
+      if (amt > availCash) amt = availCash;
+      if (amt < CFG.minOrderLamports) continue;
 
       const cid = nextClientId('b');
       orders.push({
         side: 'buy',
         client_id: cid,
         mint: cand.mint,
-        quote_lamports: orderAmt.toString(),
+        quote_lamports: amt.toString(),
         max_slippage_bps: CFG.buySlippageBps,
       });
-      cand.c.entered = true;
-      const reserve = orderAmt + txFee;
-      pending.set(cid, { clientId: cid, mint: cand.mint, side: 'buy', reservedCash: reserve, tier: cand.tier });
+      cand.c.enteredBooks.add(cand.book);
+      const reserve = amt + txFee;
+      pending.set(cid, { clientId: cid, mint: cand.mint, side: 'buy', reservedCash: reserve, book: cand.book, isInitial: true });
       freeCash -= reserve;
       availableSlots -= 1;
       openOrPending.add(cand.mint);
