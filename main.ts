@@ -1,5 +1,6 @@
 // Deterministic Pump.fun bonding-curve trading bot (agent-fun/replay/v2)
-// Iteration 1: Baseline high-conviction early climb + stop-loss / trailing-stop / time-stop.
+// Iteration 4: Multi-buyer rebound confirmation (recent unique buyers in 15-slot window),
+// stale-position exit, calibrated Tier-1 sizing, and micro-sized Tier-2 guardrail breadth.
 // Pure Node.js 22 stdlib, zero external dependencies, zero network access.
 
 import * as readline from 'node:readline';
@@ -128,6 +129,12 @@ interface SellOrder {
 
 type Order = BuyOrder | SellOrder;
 
+interface RecentBuy {
+  slot: number;
+  user: string;
+  sol: number;
+}
+
 interface CoinStats {
   mint: string;
   createSlot: number;
@@ -140,10 +147,12 @@ interface CoinStats {
   virtTok: bigint;
   lastPrice: number;
   maxPrice: number;
-  buys: number;
-  sells: number;
-  buySol: number;
-  sellSol: number;
+  peakSlot: number;
+  peakRealSol: bigint;
+  buyers: Set<string>;
+  recentBuys: RecentBuy[];
+  lastBuySol: number;
+  lastWasBuy: boolean;
   lastTradeSlot: number;
   entered: boolean;
 }
@@ -153,7 +162,7 @@ interface PositionState {
   entrySlot: number;
   entryPrice: number;
   peakPrice: number;
-  lastActiveSlot: number;
+  tier: 1 | 2;
 }
 
 interface PendingOrder {
@@ -161,27 +170,61 @@ interface PendingOrder {
   mint: string;
   side: 'buy' | 'sell';
   reservedCash: bigint;
+  tier?: 1 | 2;
 }
 
-// Strategy parameters (Iteration 1 baseline)
+// Strategy parameters (Iteration 4: Confirmed Dual-Tier Dip-Rebound)
 const CFG = {
-  minRealSol: 12n * LAMPORTS_PER_SOL,
-  maxRealSol: 70n * LAMPORTS_PER_SOL,
-  maxAgeSlots: 60,
-  maxSellsAtEntry: 6,
-  minBuyVolShare: 0.72,
-  minAvgBuySol: 1.2,
-  minOrderLamports: 15_000_000n, // 0.015 SOL (> 0.01 SOL guardrail)
-  maxOrderLamports: 400_000_000n, // 0.40 SOL
-  reserveSafetyBps: 90, // 90% of max_order_bps_of_real_reserve
-  buySlippageBps: 1500,
-  sellSlippageBps: 5000,
-  stopLossPct: 0.16,
-  trailActivatePct: 0.25,
-  trailDropPct: 0.14,
-  staleSlots: 120,
-  maxHoldSlots: 500,
-  equityGuardRatio: 0.72,
+  // Tier 1: High-conviction deep-reserve rebound with multi-buyer confirmation
+  t1MinPeakSol: 18n * LAMPORTS_PER_SOL,
+  t1MinCurSol: 9n * LAMPORTS_PER_SOL,
+  t1MinBuyers: 15,
+  t1MinTriggerBuySol: 1.0,
+  t1MinRecentBuyers: 2,
+  t1MaxStake: 550_000_000n, // 0.55 SOL
+  t1DdMin: 0.30,
+  t1DdMax: 0.60,
+
+  // Tier 2: Micro-sized mid-reserve rebound for 6h breadth (>=20 distinct mints guardrail)
+  t2MinPeakSol: 5n * LAMPORTS_PER_SOL,
+  t2MaxPeakSol: 18n * LAMPORTS_PER_SOL,
+  t2MinCurSol: 2_200_000_000n, // 2.2 SOL
+  t2MinBuyers: 6,
+  t2MinTriggerBuySol: 0.35,
+  t2MinRecentBuyers: 2,
+  t2MaxStake: 14_000_000n, // 0.014 SOL (safely above 0.01 SOL guardrail)
+  t2DdMin: 0.25,
+  t2DdMax: 0.70,
+
+  // Shared dip timing & confirmation window
+  recentWindowSlots: 15,
+  minSlotsSincePeak: 3,
+  maxSlotsSincePeak: 450,
+
+  // Execution & sizing
+  minOrderLamports: 12_000_000n, // 0.012 SOL (> 0.01 SOL guardrail)
+  reserveSafetyBps: 95,
+  buySlippageBps: 3000,
+  sellSlippageBps: 6000,
+
+  // Exit & risk controls
+  t1TakeProfitPct: 0.35,
+  t1StopLossPct: 0.25,
+  t1TrailActivatePct: 0.24,
+  t1TrailDropPct: 0.12,
+  t1StaleSlots: 90,
+  t1MaxHoldSlots: 250,
+
+  t2TakeProfitPct: 0.28,
+  t2StopLossPct: 0.20,
+  t2TrailActivatePct: 0.18,
+  t2TrailDropPct: 0.10,
+  t2StaleSlots: 70,
+  t2MaxHoldSlots: 150,
+
+  // Always keep 1 position slot reserved for Tier 1
+  tier1ReservedSlots: 1,
+  equityGuardRatio: 0.80,
 };
 
 let hello: HelloMsg | null = null;
@@ -215,28 +258,35 @@ function handleBatch(batch: BatchMsg): Order[] {
 
   // 1. Reconcile fills
   for (const fill of batch.fills) {
+    const po = pending.get(fill.client_id);
     pending.delete(fill.client_id);
-    if (fill.status === 'filled' && fill.side === 'buy') {
+    if (fill.side === 'buy') {
       const c = coins.get(fill.mint);
-      const q = Number(fill.quote_lamports);
-      const t = Number(fill.token_amount);
-      const fillPrice = t > 0 ? q / t : (c ? c.lastPrice : 0);
-      const existing = posMeta.get(fill.mint);
-      if (!existing) {
-        posMeta.set(fill.mint, {
-          mint: fill.mint,
-          entrySlot: fill.slot,
-          entryPrice: fillPrice,
-          peakPrice: Math.max(fillPrice, c ? c.lastPrice : fillPrice),
-          lastActiveSlot: fill.slot,
-        });
+      if (fill.status === 'filled') {
+        const q = Number(fill.quote_lamports);
+        const t = Number(fill.token_amount);
+        const fillPrice = t > 0 ? q / t : (c ? c.lastPrice : 0);
+        if (!posMeta.has(fill.mint)) {
+          posMeta.set(fill.mint, {
+            mint: fill.mint,
+            entrySlot: fill.slot,
+            entryPrice: fillPrice,
+            peakPrice: Math.max(fillPrice, c ? c.lastPrice : fillPrice),
+            tier: po?.tier ?? 1,
+          });
+        }
+      } else if (c && (fill.status === 'failed' || fill.status === 'rejected')) {
+        // Allow retry if a random tx failure or transient rejection blocked entry
+        c.entered = false;
       }
     }
   }
 
-  // 2. Update coin states from chain events
+  // 2. Update coin states from chain events (with intra-batch flow aggregation)
   const touchedMints: string[] = [];
   const touchedSet = new Set<string>();
+  const batchMaxBuy = new Map<string, number>();
+  const batchNetSol = new Map<string, number>();
 
   for (const ev of batch.events) {
     let c = coins.get(ev.mint);
@@ -253,10 +303,12 @@ function handleBatch(batch: BatchMsg): Order[] {
         virtTok: 0n,
         lastPrice: 0,
         maxPrice: 0,
-        buys: 0,
-        sells: 0,
-        buySol: 0,
-        sellSol: 0,
+        peakSlot: ev.slot,
+        peakRealSol: 0n,
+        buyers: new Set<string>(),
+        recentBuys: [],
+        lastBuySol: 0,
+        lastWasBuy: false,
         lastTradeSlot: ev.slot,
         entered: false,
       };
@@ -269,11 +321,17 @@ function handleBatch(batch: BatchMsg): Order[] {
     } else if (ev.event === 'TradeEvent') {
       const solAmt = Number(ev.sol_amount) / 1e9;
       if (ev.is_buy) {
-        c.buys += 1;
-        c.buySol += solAmt;
+        c.buyers.add(ev.user);
+        c.recentBuys.push({ slot: ev.slot, user: ev.user, sol: solAmt });
+        c.lastWasBuy = true;
+        c.lastBuySol = solAmt;
+        const prevMax = batchMaxBuy.get(ev.mint) ?? 0;
+        if (solAmt > prevMax) batchMaxBuy.set(ev.mint, solAmt);
+        batchNetSol.set(ev.mint, (batchNetSol.get(ev.mint) ?? 0) + solAmt);
       } else {
-        c.sells += 1;
-        c.sellSol += solAmt;
+        c.lastWasBuy = false;
+        c.lastBuySol = 0;
+        batchNetSol.set(ev.mint, (batchNetSol.get(ev.mint) ?? 0) - solAmt);
         if (c.creator && ev.user === c.creator) {
           c.creatorSold = true;
         }
@@ -283,7 +341,13 @@ function handleBatch(batch: BatchMsg): Order[] {
       c.virtSol = BigInt(ev.virtual_sol_reserves);
       c.virtTok = BigInt(ev.virtual_token_reserves);
       c.lastPrice = calcPrice(c.virtSol, c.virtTok);
-      if (c.lastPrice > c.maxPrice) c.maxPrice = c.lastPrice;
+      if (c.lastPrice > c.maxPrice) {
+        c.maxPrice = c.lastPrice;
+        c.peakSlot = ev.slot;
+      }
+      if (c.realSol > c.peakRealSol) {
+        c.peakRealSol = c.realSol;
+      }
       c.lastTradeSlot = ev.slot;
 
       if (!touchedSet.has(ev.mint)) {
@@ -365,7 +429,7 @@ function handleBatch(batch: BatchMsg): Order[] {
         entrySlot: slot,
         entryPrice: c.lastPrice,
         peakPrice: c.lastPrice,
-        lastActiveSlot: slot,
+        tier: 1,
       };
       posMeta.set(mint, meta);
     }
@@ -373,24 +437,29 @@ function handleBatch(batch: BatchMsg): Order[] {
     const curPrice = c.lastPrice;
     if (curPrice > meta.peakPrice) {
       meta.peakPrice = curPrice;
-      meta.lastActiveSlot = slot;
     }
 
     const gainPct = meta.entryPrice > 0 ? (curPrice - meta.entryPrice) / meta.entryPrice : 0;
     const dropFromPeak = meta.peakPrice > 0 ? (meta.peakPrice - curPrice) / meta.peakPrice : 0;
     const heldSlots = slot - meta.entrySlot;
-    const idleSlots = slot - c.lastTradeSlot;
+
+    const tp = meta.tier === 1 ? CFG.t1TakeProfitPct : CFG.t2TakeProfitPct;
+    const sl = meta.tier === 1 ? CFG.t1StopLossPct : CFG.t2StopLossPct;
+    const trailAct = meta.tier === 1 ? CFG.t1TrailActivatePct : CFG.t2TrailActivatePct;
+    const trailDrop = meta.tier === 1 ? CFG.t1TrailDropPct : CFG.t2TrailDropPct;
+    const staleSlots = meta.tier === 1 ? CFG.t1StaleSlots : CFG.t2StaleSlots;
+    const maxHold = meta.tier === 1 ? CFG.t1MaxHoldSlots : CFG.t2MaxHoldSlots;
 
     let shouldSell = false;
-    if (c.creatorSold) {
+    if (gainPct >= tp) {
       shouldSell = true;
-    } else if (gainPct <= -CFG.stopLossPct) {
+    } else if (gainPct <= -sl) {
       shouldSell = true;
-    } else if (meta.peakPrice >= meta.entryPrice * (1 + CFG.trailActivatePct) && dropFromPeak >= CFG.trailDropPct) {
+    } else if (meta.peakPrice >= meta.entryPrice * (1 + trailAct) && dropFromPeak >= trailDrop) {
       shouldSell = true;
-    } else if (idleSlots >= CFG.staleSlots && gainPct < 0.08) {
+    } else if (heldSlots >= staleSlots && gainPct < 0.04) {
       shouldSell = true;
-    } else if (heldSlots >= CFG.maxHoldSlots) {
+    } else if (heldSlots >= maxHold) {
       shouldSell = true;
     }
 
@@ -412,34 +481,69 @@ function handleBatch(batch: BatchMsg): Order[] {
     }
   }
 
-  // 5. Entry evaluation
+  // 5. Entry evaluation (Prioritized Dual-Tier Dip-Rebound)
   const equityGuardTriggered = peakEquity > 0n && Number(equity) < Number(peakEquity) * CFG.equityGuardRatio;
   if (!equityGuardTriggered) {
     let freeCash = cash > reservedCash ? cash - reservedCash : 0n;
     const openOrPending = new Set<string>([...heldMap.keys(), ...pendingBuyMints]);
     let availableSlots = caps.max_open_positions - openOrPending.size;
 
+    const candidates: Array<{ mint: string; tier: 1 | 2; targetStake: bigint; c: CoinStats }> = [];
+
     for (const mint of touchedMints) {
-      if (orders.length >= caps.max_orders_per_batch || availableSlots <= 0) break;
       const c = coins.get(mint);
       if (!c || c.complete || c.entered || openOrPending.has(mint)) continue;
+      if (c.maxPrice <= 0) continue;
 
-      const ageSlots = slot - c.createSlot;
-      if (ageSlots > CFG.maxAgeSlots) continue;
-      if (c.realSol < CFG.minRealSol || c.realSol > CFG.maxRealSol) continue;
-      if (c.creatorSold) continue;
-      if (c.sells > CFG.maxSellsAtEntry) continue;
+      const maxBuy = batchMaxBuy.get(mint) ?? 0;
+      const netFlow = batchNetSol.get(mint) ?? 0;
+      if (maxBuy <= 0 || netFlow <= 0) continue;
 
-      const totalVol = c.buySol + c.sellSol;
-      const buyShare = totalVol > 0 ? c.buySol / totalVol : 0;
-      const avgBuy = c.buys > 0 ? c.buySol / c.buys : 0;
-      if (buyShare < CFG.minBuyVolShare || avgBuy < CFG.minAvgBuySol) continue;
+      const dd = (c.maxPrice - c.lastPrice) / c.maxPrice;
+      const sincePeak = slot - c.peakSlot;
+      if (sincePeak < CFG.minSlotsSincePeak || sincePeak > CFG.maxSlotsSincePeak) continue;
 
-      // Require near high (not already dumping)
-      if (c.maxPrice > 0 && c.lastPrice < c.maxPrice * 0.92) continue;
+      // Prune stale recent buys and count unique recent buyers
+      while (c.recentBuys.length > 0 && slot - c.recentBuys[0].slot > CFG.recentWindowSlots) {
+        c.recentBuys.shift();
+      }
+      const recentBuyerSet = new Set<string>();
+      for (const rb of c.recentBuys) recentBuyerSet.add(rb.user);
+      const uniqueRecentBuyers = recentBuyerSet.size;
 
-      const maxCap = (c.realSol * BigInt(caps.max_order_bps_of_real_reserve) * BigInt(CFG.reserveSafetyBps)) / (BPS_DENOM * 100n);
-      let orderAmt = maxCap < CFG.maxOrderLamports ? maxCap : CFG.maxOrderLamports;
+      if (
+        c.peakRealSol >= CFG.t1MinPeakSol &&
+        c.realSol >= CFG.t1MinCurSol &&
+        c.buyers.size >= CFG.t1MinBuyers &&
+        uniqueRecentBuyers >= CFG.t1MinRecentBuyers &&
+        dd >= CFG.t1DdMin &&
+        dd <= CFG.t1DdMax &&
+        maxBuy >= CFG.t1MinTriggerBuySol
+      ) {
+        candidates.push({ mint, tier: 1, targetStake: CFG.t1MaxStake, c });
+      } else if (
+        c.peakRealSol >= CFG.t2MinPeakSol &&
+        c.peakRealSol < CFG.t2MaxPeakSol &&
+        c.realSol >= CFG.t2MinCurSol &&
+        c.buyers.size >= CFG.t2MinBuyers &&
+        uniqueRecentBuyers >= CFG.t2MinRecentBuyers &&
+        dd >= CFG.t2DdMin &&
+        dd <= CFG.t2DdMax &&
+        maxBuy >= CFG.t2MinTriggerBuySol
+      ) {
+        candidates.push({ mint, tier: 2, targetStake: CFG.t2MaxStake, c });
+      }
+    }
+
+    // Prioritize Tier 1 over Tier 2 deterministically (preserving event order within tier)
+    candidates.sort((a, b) => a.tier - b.tier);
+
+    for (const cand of candidates) {
+      if (orders.length >= caps.max_orders_per_batch || availableSlots <= 0) break;
+      if (cand.tier === 2 && availableSlots <= CFG.tier1ReservedSlots) continue;
+
+      const maxCap = (cand.c.realSol * BigInt(caps.max_order_bps_of_real_reserve) * BigInt(CFG.reserveSafetyBps)) / (BPS_DENOM * 100n);
+      const orderAmt = maxCap < cand.targetStake ? maxCap : cand.targetStake;
       if (orderAmt < CFG.minOrderLamports) continue;
       if (freeCash < orderAmt + txFee * 2n) continue;
 
@@ -447,16 +551,16 @@ function handleBatch(batch: BatchMsg): Order[] {
       orders.push({
         side: 'buy',
         client_id: cid,
-        mint,
+        mint: cand.mint,
         quote_lamports: orderAmt.toString(),
         max_slippage_bps: CFG.buySlippageBps,
       });
-      c.entered = true;
+      cand.c.entered = true;
       const reserve = orderAmt + txFee;
-      pending.set(cid, { clientId: cid, mint, side: 'buy', reservedCash: reserve });
+      pending.set(cid, { clientId: cid, mint: cand.mint, side: 'buy', reservedCash: reserve, tier: cand.tier });
       freeCash -= reserve;
       availableSlots -= 1;
-      openOrPending.add(mint);
+      openOrPending.add(cand.mint);
     }
   }
 
