@@ -1,17 +1,20 @@
 // Deterministic Pump.fun bonding-curve trading bot (agent-fun/replay/v2)
-// Iteration 24: Per-Book Pre-Graduation Controls, Per-Book Winner Scaling & Organic-Crowd Shock Filter.
-//   + Causal supply-overhang filters (snipers in first 3 slots, creator share, top-1/top-3 holders)
-//   + Decentralized fair-launch bypass (allows clean launches with top1 < 10%, top3 < 22.1%, >= 20 holders)
-//   + True-liquidation PnL (positions valued as if sold into the bot's own shifted curve)
-//   + Real-reserve sizing cap + per-book winner-only pool-cap boost (EVB 1.464x, VBot 1.932x, Shk 1.567x)
-//   + Per-book pre-graduation exit thresholds and profit/pre-grad/defensive exit pacing + 3-stage banks
-//   + Books:
+// Iteration 27: Six-Book Causal Microstructure Portfolio + Per-Book Continuous Profit Skimming.
+//   + Causal on-chain holder distribution tracking (snipers in first 3 slots, creator share, top-1/top-3 holders)
+//   + Decentralized fair-launch bypass (allows clean launches with top1 < 10%, top3 < 22.1%, >= 20 active holders)
+//   + True-liquidation PnL (positions valued as if sold into the bot's own shifted bonding curve)
+//   + Real-reserve sizing caps + per-book winner-only pool-cap multipliers + graduation-ceiling cutoffs
+//   + Per-book 3-stage profit banks, continuous repeatSkim profit harvesting, instant stop-losses,
+//     and per-book pre-graduation / profit / defensive TWAP exit pacing
+//   + Books (priority order):
 //       Book 1 (EVB):  early-age decentralized organic V-bottom (age 5-104 slots, clean supply, bounce).
 //       Book 2 (VBot): clean-supply mature V-bottom reversal (peak >= 19.7 SOL, dd 19.5-61.7%, 15-slot bounce).
-//       Book 3 (Shk):  clean-supply 5-slot flash-dump organic catch (6.0-49.4 SOL, >= 8% drop, >= 2 org buyers).
-//       Book 4 (Breadth): micro-sized dip-rebound entries so any 6h window reaches >= 20 distinct mints.
-//       Book 5 (Mom):  optional momentum book, off by default.
-// Defaults tuned via parallel beam optimization (full dev + four 6h windows + ex3 + DD & fill guards).
+//       Book 3 (Shk):  clean-supply 5-slot flash-dump organic catch (13.4-49.4 SOL, >= 8% drop, fresh organic buy).
+//       Book 4 (EVel): early decentralized launch velocity (age 1-13, broad fresh buyers, low creator/top3).
+//       Book 5 (Org):  ultra-clean mature organic dip-rebound (age >= 228, low sniper/dev/top3, >= 35 holders, bounce).
+//       Book 6 (Slow): ultra-clean mature organic steady climber (age >= 680, >= 63 holders, strong 10-slot organic flow).
+//       Book 7 (Breadth): micro-sized dip-rebound entries so any 6h window reaches >= 20 distinct mints.
+// Defaults tuned via multi-stage parallel beam & coordinate optimization across full dev + four 6h windows + ex3 + DD guards.
 // Pure Node.js 22 stdlib, zero external dependencies, zero network access.
 
 import * as readline from 'node:readline';
@@ -141,7 +144,7 @@ interface SellOrder {
 
 type Order = BuyOrder | SellOrder;
 
-type BookKind = 'evb' | 'vbot' | 'shk' | 'mom' | 'breadth';
+type BookKind = 'evb' | 'vbot' | 'shk' | 'evel' | 'org' | 'slow' | 'breadth';
 type ExitReason = '' | 'pgrad' | 'tp' | 'sl' | 'trail' | 'stale' | 'time';
 
 interface TapeEntry {
@@ -187,12 +190,13 @@ interface CoinStats {
   recent15: TapeEntry[];
   recent10: TapeEntry[];
   recent5: TapeEntry[];
-  recent30: TapeEntry[];
   // Per-book cooldowns
   lastEvbSlot: number;
   lastVbotSlot: number;
   lastShkSlot: number;
-  lastMomSlot: number;
+  lastEvelSlot: number;
+  lastOrgSlot: number;
+  lastSlowSlot: number;
   enteredBreadth: boolean;
   cooldownUntil: number;
 }
@@ -209,6 +213,7 @@ interface PositionState {
   exiting: boolean;
   exitReason: ExitReason;
   banks: number;
+  lastSkimSlot: number;
 }
 
 interface PendingOrder {
@@ -236,14 +241,17 @@ interface BookParams {
   staleSlots: number;
   staleMinGain: number;
   maxHoldSlots: number;
-  // staged profit banks: sell bankFrac of the position once true gain reaches bankGain (up to 3 stages)
+  // Staged profit banks + continuous profit skimming
   bank1Gain: number;
   bank1Frac: number;
   bank2Gain: number;
   bank2Frac: number;
   bank3Gain: number;
   bank3Frac: number;
-  // per-book execution tuning
+  repeatSkimGain: number;
+  repeatSkimFrac: number;
+  repeatSkimCd: number;
+  // Per-book execution tuning
   sellImpactBps: number;
   defSellImpactBps: number;
   pgradSellImpactBps: number;
@@ -252,85 +260,137 @@ interface BookParams {
   preGradExitRSol: bigint;
 }
 
-const NO_BANK = { bank1Gain: 99, bank1Frac: 0, bank2Gain: 99, bank2Frac: 0, bank3Gain: 99, bank3Frac: 0 };
+const NO_BANK = {
+  bank1Gain: 99, bank1Frac: 0, bank2Gain: 99, bank2Frac: 0, bank3Gain: 99, bank3Frac: 0,
+  repeatSkimGain: 99, repeatSkimFrac: 0, repeatSkimCd: 999,
+};
 
 export const DEFAULT_BOOK_CFG: Record<BookKind, BookParams> = {
   evb: {
-    posEqFrac: 0.8953,
-    realSolFrac: 0.7464,
-    maxAddRealSol: 45n * LAMPORTS_PER_SOL,
+    posEqFrac: 0.8817,
+    realSolFrac: 0.6974,
+    maxAddRealSol: 45_000_000_000n,
     initBurstAdds: 2,
     maxAdds: 300,
-    addWinSlots: 596,
+    addWinSlots: 291,
     minGreenAddGain: 0.05984,
     maxAddGain: 2.797,
-    tp: 2.01,
-    sl: 0.1895,
-    trailAct: 2.2,
+    tp: 3.748,
+    sl: 0.1931,
+    trailAct: 3.5,
     trailDrop: 0.2265,
     staleSlots: 95,
     staleMinGain: 0.05213,
     maxHoldSlots: 914,
-    bank1Gain: 0.4962, bank1Frac: 0.15, bank2Gain: 3.5, bank2Frac: 0, bank3Gain: 1.482, bank3Frac: 0.15,
-    sellImpactBps: 186, defSellImpactBps: 200, pgradSellImpactBps: 186, winBoostGain: 0.2703, winPoolMult: 1.464, preGradExitRSol: 82_650_000_000n,
+    bank1Gain: 0.4896, bank1Frac: 0, bank2Gain: 3.5, bank2Frac: 0, bank3Gain: 1.482, bank3Frac: 0.15,
+    repeatSkimGain: 0.9, repeatSkimFrac: 0.15, repeatSkimCd: 14,
+    sellImpactBps: 186, defSellImpactBps: 293, pgradSellImpactBps: 186,
+    winBoostGain: 0.1247, winPoolMult: 1.464, preGradExitRSol: 81_610_000_000n,
   },
   vbot: {
-    posEqFrac: 1.0,
-    realSolFrac: 0.724,
-    maxAddRealSol: 63_940_000_000n,
+    posEqFrac: 1,
+    realSolFrac: 0.7402,
+    maxAddRealSol: 64_470_000_000n,
     initBurstAdds: 2,
-    maxAdds: 387,
+    maxAdds: 302,
     addWinSlots: 252,
-    minGreenAddGain: -0.07678,
-    maxAddGain: 1.585,
+    minGreenAddGain: -0.09134,
+    maxAddGain: 1.442,
     tp: 2.647,
-    sl: 0.2133,
+    sl: 0.1667,
     trailAct: 0.6255,
     trailDrop: 0.2273,
     staleSlots: 110,
     staleMinGain: 0.01441,
     maxHoldSlots: 392,
     bank1Gain: 0.7384, bank1Frac: 0.5, bank2Gain: 1.576, bank2Frac: 0, bank3Gain: 3.5, bank3Frac: 0,
-    sellImpactBps: 126, defSellImpactBps: 211, pgradSellImpactBps: 289, winBoostGain: 0.229, winPoolMult: 1.932, preGradExitRSol: 79_630_000_000n,
+    repeatSkimGain: 0.55, repeatSkimFrac: 0.15, repeatSkimCd: 16,
+    sellImpactBps: 81, defSellImpactBps: 215, pgradSellImpactBps: 245,
+    winBoostGain: 0.229, winPoolMult: 1.932, preGradExitRSol: 79_630_000_000n,
   },
   shk: {
     posEqFrac: 0.9963,
-    realSolFrac: 1.80,
+    realSolFrac: 1.35,
     maxAddRealSol: 51_980_000_000n,
-    initBurstAdds: 8,
+    initBurstAdds: 10,
     maxAdds: 441,
     addWinSlots: 435,
-    minGreenAddGain: 0.03823,
+    minGreenAddGain: 0.03022,
     maxAddGain: 2.835,
     tp: 4.066,
     sl: 0.1528,
     trailAct: 0.7746,
-    trailDrop: 0.05,
+    trailDrop: 0.01,
     staleSlots: 118,
     staleMinGain: 0.06137,
     maxHoldSlots: 1673,
-    bank1Gain: 1.33, bank1Frac: 0, bank2Gain: 2, bank2Frac: 0.5, bank3Gain: 3.5, bank3Frac: 0,
-    sellImpactBps: 401, defSellImpactBps: 70, pgradSellImpactBps: 176, winBoostGain: 0.2703, winPoolMult: 1.567, preGradExitRSol: 79_630_000_000n,
+    bank1Gain: 1.33, bank1Frac: 0, bank2Gain: 2, bank2Frac: 0, bank3Gain: 3.5, bank3Frac: 0,
+    repeatSkimGain: 0.9, repeatSkimFrac: 0.15, repeatSkimCd: 9,
+    sellImpactBps: 533, defSellImpactBps: 65, pgradSellImpactBps: 165,
+    winBoostGain: 0.2662, winPoolMult: 1.567, preGradExitRSol: 79_630_000_000n,
   },
-  // Book 5: crowd-gated clean-supply momentum ladder
-  mom: {
-    posEqFrac: 0.60,
-    realSolFrac: 0.80,
-    maxAddRealSol: 41_990_000_000n,
-    initBurstAdds: 2,
-    maxAdds: 400,
-    addWinSlots: 400,
-    minGreenAddGain: 0.01102,
-    maxAddGain: 2.0,
-    tp: 3.0,
-    sl: 0.15,
-    trailAct: 0.30,
-    trailDrop: 0.15,
-    staleSlots: 113,
+  evel: {
+    posEqFrac: 0.961,
+    realSolFrac: 0.4,
+    maxAddRealSol: 47_280_000_000n,
+    initBurstAdds: 1,
+    maxAdds: 350,
+    addWinSlots: 446,
+    minGreenAddGain: -0.1948,
+    maxAddGain: 3.242,
+    tp: 1.614,
+    sl: 0.191,
+    trailAct: 0.8,
+    trailDrop: 0.2509,
+    staleSlots: 97,
+    staleMinGain: 0.03225,
+    maxHoldSlots: 373,
+    bank1Gain: 0.25, bank1Frac: 0.25, bank2Gain: 1.615, bank2Frac: 0.5, bank3Gain: 2.938, bank3Frac: 0.33,
+    repeatSkimGain: 0.9, repeatSkimFrac: 0.5, repeatSkimCd: 15,
+    sellImpactBps: 193, defSellImpactBps: 93, pgradSellImpactBps: 180,
+    winBoostGain: 0.25, winPoolMult: 3.002, preGradExitRSol: 81_000_000_000n,
+  },
+  org: {
+    posEqFrac: 1,
+    realSolFrac: 1.655,
+    maxAddRealSol: 52_210_000_000n,
+    initBurstAdds: 1,
+    maxAdds: 366,
+    addWinSlots: 458,
+    minGreenAddGain: -0.1368,
+    maxAddGain: 3.316,
+    tp: 6.5,
+    sl: 0.1357,
+    trailAct: 0.6517,
+    trailDrop: 0.22,
+    staleSlots: 110,
     staleMinGain: 0.03,
-    maxHoldSlots: 1500,
-    bank1Gain: 1, bank1Frac: 0.25, bank2Gain: 2, bank2Frac: 0.33, bank3Gain: 3.5, bank3Frac: 0,
-    sellImpactBps: 186, defSellImpactBps: 200, pgradSellImpactBps: 186, winBoostGain: 0.2703, winPoolMult: 1.464, preGradExitRSol: 79_630_000_000n,
+    maxHoldSlots: 890,
+    bank1Gain: 0.5488, bank1Frac: 0.5, bank2Gain: 1.8, bank2Frac: 0.33, bank3Gain: 3.5, bank3Frac: 0,
+    repeatSkimGain: 0.85, repeatSkimFrac: 0.25, repeatSkimCd: 45,
+    sellImpactBps: 120, defSellImpactBps: 60, pgradSellImpactBps: 184,
+    winBoostGain: 0.3469, winPoolMult: 1.0, preGradExitRSol: 76_040_000_000n,
+  },
+  slow: {
+    posEqFrac: 0.4272,
+    realSolFrac: 0.4,
+    maxAddRealSol: 71_500_000_000n,
+    initBurstAdds: 5,
+    maxAdds: 400,
+    addWinSlots: 150,
+    minGreenAddGain: 0.0881,
+    maxAddGain: 3.32,
+    tp: 5,
+    sl: 0.08,
+    trailAct: 0.8,
+    trailDrop: 0.22,
+    staleSlots: 90,
+    staleMinGain: 0.08,
+    maxHoldSlots: 2400,
+    bank1Gain: 0.3, bank1Frac: 0.33, bank2Gain: 1.6, bank2Frac: 0.33, bank3Gain: 3.0, bank3Frac: 0,
+    repeatSkimGain: 0.85, repeatSkimFrac: 0.25, repeatSkimCd: 32,
+    sellImpactBps: 253, defSellImpactBps: 70, pgradSellImpactBps: 200,
+    winBoostGain: 0.25, winPoolMult: 1.747, preGradExitRSol: 80_000_000_000n,
   },
   breadth: {
     posEqFrac: 0.01,
@@ -349,7 +409,8 @@ export const DEFAULT_BOOK_CFG: Record<BookKind, BookParams> = {
     staleMinGain: 0.03,
     maxHoldSlots: 150,
     ...NO_BANK,
-    sellImpactBps: 10000, defSellImpactBps: 10000, pgradSellImpactBps: 10000, winBoostGain: 99, winPoolMult: 1.0, preGradExitRSol: 90_000_000_000n,
+    sellImpactBps: 10000, defSellImpactBps: 10000, pgradSellImpactBps: 10000,
+    winBoostGain: 99, winPoolMult: 1.0, preGradExitRSol: 90_000_000_000n,
   },
 };
 
@@ -357,7 +418,7 @@ export const DEFAULT_CFG = {
   // Causal on-chain supply-overhang filters
   sniperAgeSlots: 3,
   maxSniperShare: 0.02593,
-  maxCreatorShare: 0.01222,
+  maxCreatorShare: 0.0107,
   decentTop1Max: 0.10,
   decentTop3Max: 0.221,
   maxWalletPriorMints: 5,
@@ -370,11 +431,11 @@ export const DEFAULT_CFG = {
   evbMaxCreatorShare: 0.02001,
   evbMaxTop1Share: 0.2766,
   evbMaxTop3Share: 0.3519,
-  evbMinActiveHolders: 7,
+  evbMinActiveHolders: 5,
   evbMinRSol: 10_730_000_000n,
   evbDdMin: 0.1398,
   evbDdMax: 0.681,
-  evbMinBounce: 0.2169,
+  evbMinBounce: 0.2245,
   evbMinOrgBuyers10: 1,
   evbCooldownSlots: 64,
 
@@ -386,34 +447,69 @@ export const DEFAULT_CFG = {
   vbotDdMin: 0.1951,
   vbotDdMax: 0.6169,
   vbotMaxSincePeak: 162,
-  vbotMinOrgBuyers10: 4,
-  vbotCooldownSlots: 46,
+  vbotMinOrgBuyers10: 3,
+  vbotCooldownSlots: 56,
 
   // Book 3: Clean-Supply 5-Slot Flash-Dump Organic Catch
   shkWinSlots: 5,
   shkMinDropPct: 0.08,
-  shkMinRSol: 6_000_000_000n,
+  shkMinRSol: 13_430_000_000n,
   shkMaxRSol: 49_440_000_000n,
   shkMinAgeSlots: 15,
-  shkMinOrgBuySol: 0.4411,
-  shkMinOrgBuyers10: 2,
-  shkCooldownSlots: 178,
+  shkMinOrgBuySol: 0.4588,
+  shkMinOrgBuyers10: 1,
+  shkCooldownSlots: 160,
 
-  // Book 5: Crowd-Gated Clean-Supply Momentum Ladder (near the high, broad fresh crowd, no rug overhang)
-  momEnabled: 0,
-  momMinRSol: 25,
-  momMaxRSol: 60,
-  momMaxDd: 0.08,
-  momMinFreshBuyers30: 15,
-  momMinNet30: 2,
-  momMaxTop1: 0.13,
-  momMaxSniper: 0.05,
-  momMaxCreator: 0.0801,
-  momMinAgeSlots: 10,
-  momCooldownSlots: 120,
-  momWinSlots: 30,
+  // Book 4: Early Decentralized Launch Velocity
+  evelEnabled: 1,
+  evelMinAgeSlots: 1,
+  evelMaxAgeSlots: 13,
+  evelMinRSol: 16_400_000_000n,
+  evelMaxRSol: 50_980_000_000n,
+  evelMinBuyers: 15,
+  evelMinOrgBuyers10: 3,
+  evelMaxCreatorShare: 0.03,
+  evelMaxTop1Share: 0.3121,
+  evelMaxTop3Share: 0.22,
+  evelMaxDd: 0.2975,
+  evelCooldownSlots: 136,
+  evelReservedSlots: 2,
 
-  // Book 4: Micro-sized Breadth (guarantees >= 20 distinct mints in 6h final window)
+  // Book 5: Ultra-Clean Mature Organic Dip-Rebound
+  orgEnabled: 1,
+  orgMinAgeSlots: 228,
+  orgMinRSol: 18_830_000_000n,
+  orgMaxRSol: 46_320_000_000n,
+  orgMaxSniperShare: 0.0796,
+  orgMaxCreatorShare: 0.02,
+  orgMaxTop1Share: 0.12,
+  orgMaxTop3Share: 0.2378,
+  orgMinActiveHolders: 35,
+  orgDdMin: 0.15,
+  orgDdMax: 0.6167,
+  orgMinBounce: 0.105,
+  orgMinOrgBuyers10: 2,
+  orgMinNet10: 0.5843,
+  orgCooldownSlots: 642,
+  orgReservedSlots: 4,
+
+  // Book 6: Ultra-Clean Mature Organic Steady Climber
+  slowEnabled: 1,
+  slowMinAgeSlots: 680,
+  slowMinRSol: 28_250_000_000n,
+  slowMaxRSol: 62_720_000_000n,
+  slowMaxSniperShare: 0.03,
+  slowMaxCreatorShare: 0.02,
+  slowMaxTop1Share: 0.11,
+  slowMaxTop3Share: 0.2145,
+  slowMinActiveHolders: 63,
+  slowDdMax: 0.1682,
+  slowMinOrgBuyers10: 3,
+  slowMinNet10: 1.5,
+  slowCooldownSlots: 1070,
+  slowReservedSlots: 4,
+
+  // Book 7: Micro-sized Breadth (guarantees >= 20 distinct mints in any 6h window)
   breadthMinPeakSol: 5n * LAMPORTS_PER_SOL,
   breadthMaxPeakSol: 22n * LAMPORTS_PER_SOL,
   breadthMinCurSol: 2_200_000_000n,
@@ -430,11 +526,11 @@ export const DEFAULT_CFG = {
   minAddGainBurst: -0.0422,
   cooldownSlots: 15,
   minOrderLamports: 12_000_000n,
-  reserveSafetyBps: 99, // 99% of max_order_bps_of_real_reserve
-  buySlippageBps: 3962,
+  reserveSafetyBps: 99,
+  buySlippageBps: 4476,
   sellSlippageBps: 10000,
-  primaryReservedSlots: 3,
-  equityGuardRatio: 0.5676,
+  primaryReservedSlots: 4,
+  equityGuardRatio: 0.45,
 };
 
 export type Cfg = typeof DEFAULT_CFG;
@@ -484,8 +580,7 @@ export function createBot(over: BotOverrides = {}) {
       if (fill.side === 'buy') {
         const c = coins.get(fill.mint);
         if (fill.status === 'filled') {
-          const existing = posMeta.get(fill.mint);
-          if (!existing) {
+          if (!posMeta.has(fill.mint)) {
             const recP = c && c.recPrice > 0 ? c.recPrice : 0;
             posMeta.set(fill.mint, {
               mint: fill.mint,
@@ -499,6 +594,7 @@ export function createBot(over: BotOverrides = {}) {
               exiting: false,
               exitReason: '',
               banks: 0,
+              lastSkimSlot: -999_999,
             });
           }
         } else if (c && po?.isInitial && !posMeta.has(fill.mint)) {
@@ -541,11 +637,12 @@ export function createBot(over: BotOverrides = {}) {
           recent15: [],
           recent10: [],
           recent5: [],
-          recent30: [],
           lastEvbSlot: -999_999,
           lastVbotSlot: -999_999,
           lastShkSlot: -999_999,
-          lastMomSlot: -999_999,
+          lastEvelSlot: -999_999,
+          lastOrgSlot: -999_999,
+          lastSlowSlot: -999_999,
           enteredBreadth: false,
           cooldownUntil: 0,
         };
@@ -571,7 +668,6 @@ export function createBot(over: BotOverrides = {}) {
         c.recVirtSol = BigInt(ev.virtual_sol_reserves);
         c.recVirtTok = BigInt(ev.virtual_token_reserves);
         c.recPrice = calcPrice(c.recVirtSol, c.recVirtTok);
-        // Default effective reserves to recorded; overwritten below by batch.marks if offset exists
         c.effRealSol = c.recRealSol;
         c.effRealTok = c.recRealTok;
         c.effVirtSol = c.recVirtSol;
@@ -624,7 +720,6 @@ export function createBot(over: BotOverrides = {}) {
         c.recent15.push(entry);
         c.recent10.push(entry);
         c.recent5.push(entry);
-        c.recent30.push(entry);
 
         if (!touchedSet.has(ev.mint)) {
           touchedSet.add(ev.mint);
@@ -658,11 +753,11 @@ export function createBot(over: BotOverrides = {}) {
       if (c) posValue += estimateSellValue(tok, c.effVirtSol, c.effVirtTok, c.effRealSol);
     }
 
-    for (const mint of posMeta.keys()) {
+    for (const [mint] of posMeta) {
       if (!heldMap.has(mint)) {
-        posMeta.delete(mint);
         const c = coins.get(mint);
         if (c) c.cooldownUntil = slot + CFG.cooldownSlots;
+        posMeta.delete(mint);
       }
     }
 
@@ -710,6 +805,7 @@ export function createBot(over: BotOverrides = {}) {
           exiting: false,
           exitReason: '',
           banks: 0,
+          lastSkimSlot: -999_999,
         };
         posMeta.set(mint, meta);
       }
@@ -754,9 +850,9 @@ export function createBot(over: BotOverrides = {}) {
         }
       }
 
-      // Staged profit banks: sell a share of the position once at each gain milestone (up to 3 stages)
+      // Per-book staged profit banks + continuous repeatSkim profit harvesting
       if (!meta.exiting && !pendingSellMints.has(mint) && freeCash >= txFee) {
-        const bankFrac =
+        let bankFrac =
           meta.banks === 0 && trueGain >= bp.bank1Gain
             ? bp.bank1Frac
             : meta.banks === 1 && trueGain >= bp.bank2Gain
@@ -764,6 +860,17 @@ export function createBot(over: BotOverrides = {}) {
               : meta.banks === 2 && trueGain >= bp.bank3Gain
                 ? bp.bank3Frac
                 : 0;
+        let isRepeat = false;
+        if (
+          bankFrac <= 0 &&
+          meta.book !== 'breadth' &&
+          bp.repeatSkimGain < 50 &&
+          trueGain >= bp.repeatSkimGain &&
+          slot - meta.lastSkimSlot >= bp.repeatSkimCd
+        ) {
+          bankFrac = bp.repeatSkimFrac;
+          isRepeat = true;
+        }
         if (bankFrac > 0) {
           const bankTok = (tokAmt * BigInt(Math.floor(bankFrac * 10_000))) / BPS_DENOM;
           if (bankTok > 0n) {
@@ -773,7 +880,8 @@ export function createBot(over: BotOverrides = {}) {
             pendingSellMints.add(mint);
             freeCash -= txFee;
           }
-          meta.banks += 1;
+          if (!isRepeat) meta.banks += 1;
+          meta.lastSkimSlot = slot;
           continue;
         }
       }
@@ -807,7 +915,7 @@ export function createBot(over: BotOverrides = {}) {
         continue;
       }
 
-      // Real-Reserve-Capped Pyramiding with Graduation-Ceiling Cutoff (never dilute into 85 SOL ceiling)
+      // Real-Reserve-Capped Pyramiding with Graduation-Ceiling Cutoff
       if (
         meta.book !== 'breadth' &&
         !pendingSellMints.has(mint) &&
@@ -855,7 +963,7 @@ export function createBot(over: BotOverrides = {}) {
       }
     }
 
-    // 5. New entry evaluation (Prioritized: EVB > VBot > Shk > Breadth)
+    // 5. New entry evaluation (Prioritized: EVB > VBot > Shk > EVel > Org > Slow > Breadth)
     const equityGuardTriggered = peakEquity > 0n && Number(equity) < Number(peakEquity) * CFG.equityGuardRatio;
     if (!equityGuardTriggered) {
       const openOrPending = new Set<string>([...heldMap.keys(), ...pendingBuyMints]);
@@ -871,7 +979,6 @@ export function createBot(over: BotOverrides = {}) {
         while (c.recent15.length > 0 && slot - c.recent15[0].slot > CFG.vbotWinSlots) c.recent15.shift();
         while (c.recent10.length > 0 && slot - c.recent10[0].slot > 10) c.recent10.shift();
         while (c.recent5.length > 0 && slot - c.recent5[0].slot > CFG.shkWinSlots) c.recent5.shift();
-        while (c.recent30.length > 0 && slot - c.recent30[0].slot > CFG.momWinSlots) c.recent30.shift();
 
         const maxBuy = batchMaxBuy.get(mint) ?? 0;
         const maxOrgBuy = batchMaxOrgBuy.get(mint) ?? 0;
@@ -921,12 +1028,18 @@ export function createBot(over: BotOverrides = {}) {
         const bounce15 = minR15 > 0 && minR15 < Infinity ? (curRNum - minR15) / minR15 : 0;
 
         const uob10 = new Set<string>();
+        let net10 = 0;
         for (const r of c.recent10) {
-          if (r.isBuy && r.priorMints <= CFG.maxWalletPriorMints) uob10.add(r.user);
+          if (r.isBuy) {
+            net10 += r.sol;
+            if (r.priorMints <= CFG.maxWalletPriorMints) uob10.add(r.user);
+          } else {
+            net10 -= r.sol;
+          }
         }
 
         let chosenBook: BookKind | null = null;
-        let priority = 4;
+        let priority = 6;
 
         // Book 1: Early-Age Decentralized Organic V-Bottom
         if (
@@ -987,34 +1100,74 @@ export function createBot(over: BotOverrides = {}) {
           }
         }
 
-        // Book 5: Crowd-Gated Clean-Supply Momentum Ladder
+        // Book 4: Early Decentralized Launch Velocity
         if (
           !chosenBook &&
-          CFG.momEnabled > 0 &&
-          slot - c.lastMomSlot >= CFG.momCooldownSlots &&
-          age >= CFG.momMinAgeSlots &&
-          curRNum >= CFG.momMinRSol &&
-          curRNum <= CFG.momMaxRSol &&
-          dd <= CFG.momMaxDd &&
-          top1Share < CFG.momMaxTop1 &&
-          sniperShare < CFG.momMaxSniper &&
-          creatorShare < CFG.momMaxCreator
+          CFG.evelEnabled > 0 &&
+          slot - c.lastEvelSlot >= CFG.evelCooldownSlots &&
+          age >= CFG.evelMinAgeSlots &&
+          age <= CFG.evelMaxAgeSlots &&
+          c.recRealSol >= CFG.evelMinRSol &&
+          c.recRealSol <= CFG.evelMaxRSol &&
+          c.buyers.size >= CFG.evelMinBuyers &&
+          uob10.size >= CFG.evelMinOrgBuyers10 &&
+          creatorShare < CFG.evelMaxCreatorShare &&
+          top1Share < CFG.evelMaxTop1Share &&
+          top3Share < CFG.evelMaxTop3Share &&
+          dd <= CFG.evelMaxDd &&
+          netFlow > 0
         ) {
-          const fresh30 = new Set<string>();
-          let net30 = 0;
-          for (const r of c.recent30) {
-            if (r.isBuy) {
-              net30 += r.sol;
-              if (r.priorMints <= CFG.maxWalletPriorMints) fresh30.add(r.user);
-            } else net30 -= r.sol;
-          }
-          if (fresh30.size >= CFG.momMinFreshBuyers30 && net30 >= CFG.momMinNet30) {
-            chosenBook = 'mom';
-            priority = 3;
-          }
+          chosenBook = 'evel';
+          priority = 3;
         }
 
-        // Book 4: Micro-sized Breadth (guarantees >= 20 distinct mints in 6h final window)
+        // Book 5: Ultra-Clean Mature Organic Dip-Rebound
+        if (
+          !chosenBook &&
+          CFG.orgEnabled > 0 &&
+          slot - c.lastOrgSlot >= CFG.orgCooldownSlots &&
+          age >= CFG.orgMinAgeSlots &&
+          c.recRealSol >= CFG.orgMinRSol &&
+          c.recRealSol <= CFG.orgMaxRSol &&
+          sniperShare < CFG.orgMaxSniperShare &&
+          creatorShare < CFG.orgMaxCreatorShare &&
+          top1Share < CFG.orgMaxTop1Share &&
+          top3Share < CFG.orgMaxTop3Share &&
+          activeHolders >= CFG.orgMinActiveHolders &&
+          dd >= CFG.orgDdMin &&
+          dd <= CFG.orgDdMax &&
+          bounce15 >= CFG.orgMinBounce &&
+          uob10.size >= CFG.orgMinOrgBuyers10 &&
+          net10 >= CFG.orgMinNet10 &&
+          netFlow > 0
+        ) {
+          chosenBook = 'org';
+          priority = 4;
+        }
+
+        // Book 6: Ultra-Clean Mature Organic Steady Climber
+        if (
+          !chosenBook &&
+          CFG.slowEnabled > 0 &&
+          slot - c.lastSlowSlot >= CFG.slowCooldownSlots &&
+          age >= CFG.slowMinAgeSlots &&
+          c.recRealSol >= CFG.slowMinRSol &&
+          c.recRealSol <= CFG.slowMaxRSol &&
+          sniperShare < CFG.slowMaxSniperShare &&
+          creatorShare < CFG.slowMaxCreatorShare &&
+          top1Share < CFG.slowMaxTop1Share &&
+          top3Share < CFG.slowMaxTop3Share &&
+          activeHolders >= CFG.slowMinActiveHolders &&
+          dd <= CFG.slowDdMax &&
+          uob10.size >= CFG.slowMinOrgBuyers10 &&
+          net10 >= CFG.slowMinNet10 &&
+          netFlow > 0
+        ) {
+          chosenBook = 'slow';
+          priority = 5;
+        }
+
+        // Book 7: Micro-sized Breadth (guarantees >= 20 distinct mints in any 6h window)
         if (
           !chosenBook &&
           !c.enteredBreadth &&
@@ -1033,7 +1186,7 @@ export function createBot(over: BotOverrides = {}) {
           for (const r of c.recent15) if (r.isBuy) uniq15.add(r.user);
           if (uniq15.size >= CFG.breadthMinRecentBuyers) {
             chosenBook = 'breadth';
-            priority = 4;
+            priority = 6;
           }
         }
 
@@ -1055,6 +1208,9 @@ export function createBot(over: BotOverrides = {}) {
       for (const cand of candidates) {
         if (availableSlots <= 0 || orders.length >= caps.max_orders_per_batch) break;
         if (cand.book === 'breadth' && availableSlots <= CFG.primaryReservedSlots) continue;
+        if (cand.book === 'evel' && availableSlots <= CFG.evelReservedSlots) continue;
+        if (cand.book === 'org' && availableSlots <= CFG.orgReservedSlots) continue;
+        if (cand.book === 'slow' && availableSlots <= CFG.slowReservedSlots) continue;
 
         const availCash = freeCash > txFee * 3n ? freeCash - txFee * 3n : 0n;
         const amt = cand.maxStake < availCash ? cand.maxStake : availCash;
@@ -1078,14 +1234,16 @@ export function createBot(over: BotOverrides = {}) {
           book: cand.book,
           isInitial: true,
         });
-        if (LAB) ((globalThis as { __LOG__?: unknown[] }).__LOG__ ??= []).push({ mint: cand.mint, slot, book: cand.book });
-      if (cand.book === 'evb') cand.c.lastEvbSlot = slot;
-        if (cand.book === 'vbot') cand.c.lastVbotSlot = slot;
-        if (cand.book === 'shk') cand.c.lastShkSlot = slot;
-        if (cand.book === 'mom') cand.c.lastMomSlot = slot;
-        if (cand.book === 'breadth') cand.c.enteredBreadth = true;
         freeCash -= reserve;
         availableSlots -= 1;
+
+        if (cand.book === 'evb') cand.c.lastEvbSlot = slot;
+        else if (cand.book === 'vbot') cand.c.lastVbotSlot = slot;
+        else if (cand.book === 'shk') cand.c.lastShkSlot = slot;
+        else if (cand.book === 'evel') cand.c.lastEvelSlot = slot;
+        else if (cand.book === 'org') cand.c.lastOrgSlot = slot;
+        else if (cand.book === 'slow') cand.c.lastSlowSlot = slot;
+        else cand.c.enteredBreadth = true;
       }
     }
 
@@ -1093,17 +1251,15 @@ export function createBot(over: BotOverrides = {}) {
   }
 
   return {
-    onHello(msg: HelloMsg): void {
-      hello = msg;
-      peakEquity = BigInt(msg.capital.lamports);
+    onHello(h: HelloMsg) {
+      hello = h;
+      peakEquity = BigInt(h.capital.lamports);
     },
-    onBatch(msg: BatchMsg): Order[] {
-      return handleBatch(msg);
-    },
+    onBatch: handleBatch,
   };
 }
 
-if (!(globalThis as { __MAKEFUN_LAB__?: boolean }).__MAKEFUN_LAB__) {
+if (!LAB) {
   const bot = createBot();
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', (line: string) => {
@@ -1118,7 +1274,7 @@ if (!(globalThis as { __MAKEFUN_LAB__?: boolean }).__MAKEFUN_LAB__) {
       bot.onHello(msg);
     } else if (msg.type === 'batch') {
       const orders = bot.onBatch(msg);
-      process.stdout.write(JSON.stringify({ type: 'reply', seq: msg.seq, orders }) + '\n');
+      process.stdout.write(`${JSON.stringify({ type: 'reply', seq: msg.seq, orders })}\n`);
     } else if (msg.type === 'done') {
       rl.close();
     }
