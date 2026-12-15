@@ -1,17 +1,17 @@
 // Deterministic Pump.fun bonding-curve trading bot (agent-fun/replay/v2)
-// Iteration 22: Decentralized Fair-Launch Bypass, Winner-Only Pool-Cap Pyramiding & Multi-Book Staged Banks.
+// Iteration 23: Per-Book Execution Pacing, Per-Book Winner Pool-Cap Multipliers & 3-Stage Profit Banks.
 //   + Causal supply-overhang filters (snipers in first 3 slots, creator share, top-1/top-3 holders)
 //   + Decentralized fair-launch bypass (allows clean launches with top1 < 8%, top3 < 25%, >= 20 holders)
 //   + True-liquidation PnL (positions valued as if sold into the bot's own shifted curve)
-//   + Real-reserve sizing cap + winner-only pool-cap boost once trueGain >= 27% (zero extra risk on losers)
-//   + Staged profit banks across EVB, VBot, and Shk; separate defensive exit pacing for stale/time exits
+//   + Real-reserve sizing cap + per-book winner-only pool-cap multiplier once trueGain >= 27%
+//   + 3-stage profit banks and per-book profit/defensive exit tranche pacing across EVB, VBot, and Shk
 //   + Books:
-//       Book 1 (EVB):  early-age decentralized organic V-bottom (age 4-77 slots, clean supply, bounce).
-//       Book 2 (VBot): clean-supply mature V-bottom reversal (peak >= 20.59 SOL, dd 20-66%, 15-slot bounce).
-//       Book 3 (Shk):  clean-supply 6-slot flash-dump organic catch (16.3-45.9 SOL real reserves).
+//       Book 1 (EVB):  early-age decentralized organic V-bottom (age 4-104 slots, clean supply, bounce).
+//       Book 2 (VBot): clean-supply mature V-bottom reversal (peak >= 19.7 SOL, dd 19.5-61.7%, 15-slot bounce).
+//       Book 3 (Shk):  clean-supply 5-slot flash-dump organic catch (17.1-49.4 SOL real reserves, >= 8% drop).
 //       Book 4 (Breadth): micro-sized dip-rebound entries so any 6h window reaches >= 20 distinct mints.
 //       Book 5 (Mom):  optional momentum book, off by default.
-// Defaults tuned via multi-window optimization (full dev + four 6h windows) with drawdown & jitter checks.
+// Defaults tuned via parallel beam optimization (full dev + four 6h windows + ex3 + DD & fill guards).
 // Pure Node.js 22 stdlib, zero external dependencies, zero network access.
 
 import * as readline from 'node:readline';
@@ -236,69 +236,78 @@ interface BookParams {
   staleSlots: number;
   staleMinGain: number;
   maxHoldSlots: number;
-  // staged profit banks: sell bankFrac of the position once true gain reaches bankGain (two stages)
+  // staged profit banks: sell bankFrac of the position once true gain reaches bankGain (up to 3 stages)
   bank1Gain: number;
   bank1Frac: number;
   bank2Gain: number;
   bank2Frac: number;
+  bank3Gain: number;
+  bank3Frac: number;
+  // per-book execution tuning
+  sellImpactBps: number;
+  defSellImpactBps: number;
+  winPoolMult: number;
 }
 
-const NO_BANK = { bank1Gain: 99, bank1Frac: 0, bank2Gain: 99, bank2Frac: 0 };
+const NO_BANK = { bank1Gain: 99, bank1Frac: 0, bank2Gain: 99, bank2Frac: 0, bank3Gain: 99, bank3Frac: 0 };
 
 export const DEFAULT_BOOK_CFG: Record<BookKind, BookParams> = {
   evb: {
-    posEqFrac: 0.9448,
-    realSolFrac: 0.60,
+    posEqFrac: 0.8953,
+    realSolFrac: 0.7464,
     maxAddRealSol: 45n * LAMPORTS_PER_SOL,
     initBurstAdds: 2,
     maxAdds: 300,
-    addWinSlots: 630,
+    addWinSlots: 596,
     minGreenAddGain: 0.05984,
     maxAddGain: 2.797,
     tp: 2.01,
-    sl: 0.18,
+    sl: 0.1895,
     trailAct: 1.924,
-    trailDrop: 0.2469,
-    staleSlots: 102,
-    staleMinGain: 0.05666,
-    maxHoldSlots: 816,
-    bank1Gain: 0.6264, bank1Frac: 0.25, bank2Gain: 2, bank2Frac: 0.5,
+    trailDrop: 0.2265,
+    staleSlots: 95,
+    staleMinGain: 0.05213,
+    maxHoldSlots: 914,
+    bank1Gain: 0.4962, bank1Frac: 0.25, bank2Gain: 3.5, bank2Frac: 0.5, bank3Gain: 1.5, bank3Frac: 0.15,
+    sellImpactBps: 186, defSellImpactBps: 200, winPoolMult: 1.464,
   },
   vbot: {
     posEqFrac: 1.0,
-    realSolFrac: 0.855,
-    maxAddRealSol: 56_680_000_000n,
-    initBurstAdds: 7,
+    realSolFrac: 0.724,
+    maxAddRealSol: 63_940_000_000n,
+    initBurstAdds: 5,
     maxAdds: 387,
-    addWinSlots: 218,
-    minGreenAddGain: -0.05,
-    maxAddGain: 1.361,
+    addWinSlots: 291,
+    minGreenAddGain: -0.07678,
+    maxAddGain: 1.585,
     tp: 2.647,
     sl: 0.2342,
-    trailAct: 0.7063,
+    trailAct: 0.6255,
     trailDrop: 0.3372,
     staleSlots: 110,
     staleMinGain: 0.01441,
     maxHoldSlots: 392,
-    bank1Gain: 0.7384, bank1Frac: 0.5, bank2Gain: 2, bank2Frac: 0,
+    bank1Gain: 0.7384, bank1Frac: 0.5, bank2Gain: 1.576, bank2Frac: 0, bank3Gain: 3.5, bank3Frac: 0,
+    sellImpactBps: 289, defSellImpactBps: 207, winPoolMult: 1.932,
   },
   shk: {
     posEqFrac: 1.0,
-    realSolFrac: 0.95,
-    maxAddRealSol: 49_480_000_000n,
+    realSolFrac: 1.388,
+    maxAddRealSol: 51_980_000_000n,
     initBurstAdds: 7,
     maxAdds: 441,
-    addWinSlots: 558,
+    addWinSlots: 435,
     minGreenAddGain: 0.03823,
-    maxAddGain: 2.50,
+    maxAddGain: 2.835,
     tp: 4.066,
-    sl: 0.1097,
-    trailAct: 0.6877,
-    trailDrop: 0.10,
-    staleSlots: 121,
-    staleMinGain: 0.03827,
+    sl: 0.1528,
+    trailAct: 0.7746,
+    trailDrop: 0.08218,
+    staleSlots: 118,
+    staleMinGain: 0.06137,
     maxHoldSlots: 1673,
-    bank1Gain: 1.372, bank1Frac: 0, bank2Gain: 2, bank2Frac: 0.33,
+    bank1Gain: 1.372, bank1Frac: 0, bank2Gain: 2, bank2Frac: 0.5, bank3Gain: 3.5, bank3Frac: 0,
+    sellImpactBps: 176, defSellImpactBps: 70, winPoolMult: 1.567,
   },
   // Book 5: crowd-gated clean-supply momentum ladder
   mom: {
@@ -317,7 +326,8 @@ export const DEFAULT_BOOK_CFG: Record<BookKind, BookParams> = {
     staleSlots: 113,
     staleMinGain: 0.03,
     maxHoldSlots: 1500,
-    bank1Gain: 1, bank1Frac: 0.25, bank2Gain: 2, bank2Frac: 0.33,
+    bank1Gain: 1, bank1Frac: 0.25, bank2Gain: 2, bank2Frac: 0.33, bank3Gain: 3.5, bank3Frac: 0,
+    sellImpactBps: 186, defSellImpactBps: 200, winPoolMult: 1.464,
   },
   breadth: {
     posEqFrac: 0.01,
@@ -336,14 +346,15 @@ export const DEFAULT_BOOK_CFG: Record<BookKind, BookParams> = {
     staleMinGain: 0.03,
     maxHoldSlots: 150,
     ...NO_BANK,
+    sellImpactBps: 10000, defSellImpactBps: 10000, winPoolMult: 1.0,
   },
 };
 
 export const DEFAULT_CFG = {
   // Causal on-chain supply-overhang filters
   sniperAgeSlots: 3,
-  maxSniperShare: 0.04713,
-  maxCreatorShare: 0.00987,
+  maxSniperShare: 0.02593,
+  maxCreatorShare: 0.01222,
   decentTop1Max: 0.08,
   decentTop3Max: 0.25,
   maxWalletPriorMints: 5,
@@ -351,38 +362,38 @@ export const DEFAULT_CFG = {
 
   // Book 1: Early-Age Decentralized Organic V-Bottom
   evbMinAgeSlots: 4,
-  evbMaxAgeSlots: 77,
+  evbMaxAgeSlots: 104,
   evbMinSells: 3,
   evbMaxCreatorShare: 0.02001,
   evbMaxTop1Share: 0.2609,
   evbMaxTop3Share: 0.3519,
   evbMinActiveHolders: 7,
-  evbMinRSol: 10_300_000_000n,
-  evbDdMin: 0.1443,
-  evbDdMax: 0.6589,
+  evbMinRSol: 10_730_000_000n,
+  evbDdMin: 0.1398,
+  evbDdMax: 0.681,
   evbMinBounce: 0.2169,
-  evbMinOrgBuyers10: 2,
-  evbCooldownSlots: 50,
+  evbMinOrgBuyers10: 1,
+  evbCooldownSlots: 64,
 
   // Book 2: Clean-Supply Mature V-Bottom Reversal
   vbotWinSlots: 15,
   vbotMinBounce: 0.1093,
-  vbotMinRSol: 14_260_000_000n,
-  vbotMinPeakSol: 20_590_000_000n,
+  vbotMinRSol: 14_010_000_000n,
+  vbotMinPeakSol: 19_700_000_000n,
   vbotDdMin: 0.1951,
-  vbotDdMax: 0.6643,
+  vbotDdMax: 0.6169,
   vbotMaxSincePeak: 162,
   vbotMinOrgBuyers10: 4,
-  vbotCooldownSlots: 117,
+  vbotCooldownSlots: 46,
 
-  // Book 3: Clean-Supply 6-Slot Flash-Dump Organic Catch
-  shkWinSlots: 6,
-  shkMinDropPct: 0.15,
-  shkMinRSol: 16_330_000_000n,
-  shkMaxRSol: 45_880_000_000n,
+  // Book 3: Clean-Supply 5-Slot Flash-Dump Organic Catch
+  shkWinSlots: 5,
+  shkMinDropPct: 0.08,
+  shkMinRSol: 17_130_000_000n,
+  shkMaxRSol: 49_440_000_000n,
   shkMinAgeSlots: 15,
   shkMinOrgBuySol: 0.4411,
-  shkCooldownSlots: 132,
+  shkCooldownSlots: 178,
 
   // Book 5: Crowd-Gated Clean-Supply Momentum Ladder (near the high, broad fresh crowd, no rug overhang)
   momEnabled: 0,
@@ -412,16 +423,13 @@ export const DEFAULT_CFG = {
   breadthMaxSlotsSincePeak: 450,
 
   // Shared execution & risk controls
-  preGradExitRSol: 80_540_000_000n,
+  preGradExitRSol: 79_630_000_000n,
   minAddGainBurst: -0.04602,
-  cooldownSlots: 16,
-  sellImpactBps: 186, // 1.86% of effVirtTok per paced profit/pgrad/trail exit tranche (SL is instant 1-shot)
-  defSellImpactBps: 200, // 2.00% of effVirtTok per defensive stale/time exit tranche
+  cooldownSlots: 15,
   winBoostGain: 0.2703, // trueGain threshold to boost poolCap on proven runners
-  winPoolMult: 1.464, // poolCap multiplier once trueGain >= winBoostGain
   minOrderLamports: 12_000_000n,
   reserveSafetyBps: 99, // 99% of max_order_bps_of_real_reserve
-  buySlippageBps: 4542,
+  buySlippageBps: 4815,
   sellSlippageBps: 10000,
   primaryReservedSlots: 3,
   equityGuardRatio: 0.5676,
@@ -744,9 +752,16 @@ export function createBot(over: BotOverrides = {}) {
         }
       }
 
-      // Staged profit banks: sell a share of the position once at each gain milestone, keep the runner
+      // Staged profit banks: sell a share of the position once at each gain milestone (up to 3 stages)
       if (!meta.exiting && !pendingSellMints.has(mint) && freeCash >= txFee) {
-        const bankFrac = meta.banks === 0 && trueGain >= bp.bank1Gain ? bp.bank1Frac : meta.banks === 1 && trueGain >= bp.bank2Gain ? bp.bank2Frac : 0;
+        const bankFrac =
+          meta.banks === 0 && trueGain >= bp.bank1Gain
+            ? bp.bank1Frac
+            : meta.banks === 1 && trueGain >= bp.bank2Gain
+              ? bp.bank2Frac
+              : meta.banks === 2 && trueGain >= bp.bank3Gain
+                ? bp.bank3Frac
+                : 0;
         if (bankFrac > 0) {
           const bankTok = (tokAmt * BigInt(Math.floor(bankFrac * 10_000))) / BPS_DENOM;
           if (bankTok > 0n) {
@@ -761,10 +776,10 @@ export function createBot(over: BotOverrides = {}) {
         }
       }
 
-      // Stop-loss exits 100% instantly in 1 shot; profit/pgrad/trail pace at sellImpactBps; stale/time at defSellImpactBps
+      // Stop-loss exits 100% instantly in 1 shot; profit/pgrad/trail pace at bp.sellImpactBps; stale/time at bp.defSellImpactBps
       if (meta.exiting) {
         if (!pendingSellMints.has(mint) && tokAmt > 0n && freeCash >= txFee) {
-          const impBps = meta.exitReason === 'stale' || meta.exitReason === 'time' ? CFG.defSellImpactBps : CFG.sellImpactBps;
+          const impBps = meta.exitReason === 'stale' || meta.exitReason === 'time' ? bp.defSellImpactBps : bp.sellImpactBps;
           const maxTrancheTok = (c.effVirtTok * BigInt(impBps)) / BPS_DENOM;
           const sellTok =
             meta.exitReason === 'sl' || meta.book === 'breadth' || maxTrancheTok <= 0n || tokAmt <= maxTrancheTok
@@ -793,7 +808,7 @@ export function createBot(over: BotOverrides = {}) {
         c.effRealTok > 1_000_000n
       ) {
         const eqCap = BigInt(Math.floor(Number(equity) * bp.posEqFrac));
-        const pMult = trueGain >= CFG.winBoostGain ? CFG.winPoolMult : 1.0;
+        const pMult = trueGain >= CFG.winBoostGain ? bp.winPoolMult : 1.0;
         const poolCap = BigInt(Math.floor(Number(c.recRealSol) * bp.realSolFrac * pMult));
         const maxPosLamports = eqCap < poolCap ? eqCap : poolCap;
         const committed = costLamports + (pendingBuyCostByMint.get(mint) ?? 0n);
